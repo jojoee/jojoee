@@ -1,54 +1,18 @@
-import math
-import time
-import sys
-import pytz
-import dateutil.parser
-from typing import List, Dict
-from datetime import datetime
-import requests
-import requests_cache
-import os
 import logging
+import math
+import os
+import sys
+from datetime import UTC, datetime, timedelta
+from typing import Dict, List
 
-# env
-GITHUB_USER = os.environ.get('GH_USER')
-GITHUB_TOKEN = os.environ.get('GH_TOKEN')
+import pytz
+import requests
+from dateutil.relativedelta import relativedelta
 
-# constant
-tz = "Asia/Bangkok"
-
-# variable
-n_commits: List[str] = []
-clock_percent_d: Dict[str, float] = {}
-
-# argument parsing
-args = sys.argv[1:]
-is_dryrun = False
-is_debug = False
-for arg in args:
-    if arg.startswith("--dryrun"):
-        is_dryrun = True
-    elif arg.startswith("--debug"):
-        is_debug = True
-    else:
-        sys.exit("you are passing invalid argument")
-
-# logger
-logging_level = logging.DEBUG if is_debug else logging.INFO
-logging.basicConfig(level=logging_level)
-
-# argument parsing
-logging.info('argument parsing: data %s', args)
-
-# setup cache
-cache_name = 'github_cache'
-logging.info("setup local cache: name %s, start" % cache_name)
-requests_cache.install_cache(
-    cache_name=cache_name,
-    backend='sqlite',
-    expire_after=60 * 30
-)
-logging.info("setup local cache: name %s, finish" % cache_name)
+COMMIT_SEARCH_URL = "https://api.github.com/search/commits"
+COMMITS_PER_PAGE = 100
+MAX_COMMIT_PAGES = 5
+LOCAL_TIMEZONE = pytz.timezone("Asia/Bangkok")
 
 
 # helper
@@ -67,22 +31,10 @@ def percent_to_progressbar(percent: float):
     return "[%s%s]" % (n_items * "*", n_spaces * "-")
 
 
-def datetime_from_utc_to_local(date_str: str) -> datetime:
+def local_dates_to_clock_count(dates: List[datetime]) -> List[int]:
     """
 
-    :param date_str:
-    :return:
-    """
-    utctime = dateutil.parser.parse(date_str)
-    localtime = utctime.astimezone(pytz.timezone(tz))
-
-    return localtime
-
-
-def local_dates_to_clock_count(dates: List[datetime]) -> [float]:
-    """
-
-    :param dates: list of date string in ISO8601 format e.g. "2022-03-17T01:55:45Z"
+    :param dates: commit timestamps in the local timezone
     :return: array of count following by [morning, day, evening, night]
     """
     evening = 0
@@ -109,7 +61,25 @@ def local_dates_to_clock_count(dates: List[datetime]) -> [float]:
 
 
 def show_commit_text() -> None:
-    print("""Hi :smiley: :wave:   , in the latest %s commits :bug:, am I morning person ?
+    is_dryrun = False
+    is_debug = False
+    for arg in sys.argv[1:]:
+        if arg.startswith("--dryrun"):
+            is_dryrun = True
+        elif arg.startswith("--debug"):
+            is_debug = True
+        else:
+            sys.exit("you are passing invalid argument")
+
+    logging.basicConfig(level=logging.DEBUG if is_debug else logging.INFO)
+    if is_dryrun:
+        n_commits, clock_percent_d = proceed_dryrun()
+    else:
+        n_commits, clock_percent_d = proceed()
+    if not n_commits:
+        return
+
+    print("""Hi :smiley: :wave:   , in the latest %s commits from the past 12 months :bug:, am I morning person ?
 | | | | |%%|
 | --- | --- | --- | --- | --- |
 | :sunny: | Morning | (06.00-12.00] | %s | %.2f |
@@ -125,69 +95,80 @@ def show_commit_text() -> None:
     ))
 
 
-def proceed() -> None:
-    global clock_percent_d
-    global n_commits
+def search_commit_dates(user: str, token: str, end: datetime) -> List[datetime]:
+    """
+    :param user: GitHub account whose authored commits are counted
+    :param token: GitHub API credential
+    :param end: exclusive end of the search window, in UTC at second precision
+    :return: unique committer timestamps in the local timezone
+    """
+    start = end - relativedelta(years=1)
+    last_second = end - timedelta(seconds=1)
+    date_range = f"{start:%Y-%m-%dT%H:%M:%SZ}..{last_second:%Y-%m-%dT%H:%M:%SZ}"
+    params = {
+        "q": f"author:{user} committer-date:{date_range}",
+        "sort": "committer-date",
+        "order": "desc",
+        "per_page": COMMITS_PER_PAGE,
+    }
+    dates_by_sha: Dict[str, datetime] = {}
+    for page in range(1, MAX_COMMIT_PAGES + 1):
+        response = requests.get(
+            COMMIT_SEARCH_URL,
+            auth=(user, token),
+            params={**params, "page": page},
+            headers={"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2026-03-10"},
+            timeout=10.0,
+        )
+        response.raise_for_status()
+        result = response.json()
+        if not isinstance(result, dict):
+            raise ValueError("GitHub returned an invalid commit search response")
+        if result.get("incomplete_results") is not False:
+            raise ValueError("GitHub returned incomplete commit search results")
+        items = result.get("items")
+        has_next_page = "next" in response.links
+        if not isinstance(items, list) or len(items) > COMMITS_PER_PAGE or (has_next_page and not items):
+            raise ValueError("GitHub returned an invalid commit search page")
 
-    # get data and convert to Dict[]
-    logging.info("get event data from github: name jojoee, start")
-    target_api = "https://api.github.com/users/jojoee/events?per_page=100"
-    requests_auth = (GITHUB_USER, GITHUB_TOKEN)
-    events = requests.get(target_api, auth=requests_auth, timeout=10.0).json()
-    logging.debug("get event data from github: name jojoee, finish, %s", events)
+        for item in items:
+            sha = item.get("sha") if isinstance(item, dict) else None
+            commit = item.get("commit") if isinstance(item, dict) else None
+            committer = commit.get("committer") if isinstance(commit, dict) else None
+            date = committer.get("date") if isinstance(committer, dict) else None
+            if not isinstance(sha, str) or not sha or not isinstance(date, str):
+                raise ValueError("GitHub returned a commit without a SHA or committer date")
+            try:
+                timestamp = datetime.fromisoformat(date)
+            except ValueError:
+                raise ValueError("GitHub returned an invalid committer date") from None
+            if timestamp.tzinfo is None or not start <= timestamp < end:
+                raise ValueError("GitHub returned a committer date outside the search window")
+            dates_by_sha.setdefault(sha, timestamp.astimezone(LOCAL_TIMEZONE))
 
-    # validate API response is a list
-    if not isinstance(events, list):
-        logging.error("GitHub API returned error: %s", events)
+        if not has_next_page:
+            break
+
+    return list(dates_by_sha.values())
+
+
+def proceed() -> tuple[int, Dict[str, float]]:
+    user = os.environ.get("GH_USER")
+    token = os.environ.get("GH_TOKEN")
+    if not user or not token:
+        logging.error("GH_USER and GH_TOKEN are required for live README generation")
         sys.exit(1)
 
-    # proceed the events - collect commit data from PushEvents using Compare API
-    logging.info("get commit data from github: name jojoee, start")
-    local_dates: List[datetime] = []
+    try:
+        local_dates = search_commit_dates(user, token, datetime.now(UTC).replace(microsecond=0))
+    except (requests.RequestException, ValueError) as error:
+        logging.error("GitHub commit search failed: %s", error)
+        sys.exit(1)
 
-    for event in events:
-        if not isinstance(event, dict) or event.get("type") != "PushEvent":
-            continue
-
-        payload = event.get("payload", {})
-        repo_name = event.get("repo", {}).get("name", "")
-        before_sha = payload.get("before", "")
-        head_sha = payload.get("head", "")
-
-        if not (repo_name and before_sha and head_sha):
-            continue
-
-        compare_url = f"https://api.github.com/repos/{repo_name}/compare/{before_sha}...{head_sha}"
-        logging.debug("Using compare API: %s", compare_url)
-
-        time.sleep(0.2)  # rate limit
-        requests_auth = (GITHUB_USER, GITHUB_TOKEN)
-        compare_res = requests.get(compare_url, auth=requests_auth, timeout=10.0).json()
-
-        if not isinstance(compare_res, dict):
-            logging.warning("Invalid compare response: %s", compare_res)
-            continue
-
-        for commit in compare_res.get("commits", []):
-            try:
-                commit_date = commit.get("commit", {}).get("committer", {}).get("date", "")
-                if commit_date:
-                    local_date = datetime_from_utc_to_local(commit_date)
-                    local_dates.append(local_date)
-            except (KeyError, TypeError) as e:
-                logging.warning("Failed to parse commit date: %s", e)
-                continue
-
-    logging.info("get commit data from github: name jojoee, finish")
-
-    # print
     n_commits = len(local_dates)
-    logging.info("n_commits: %s", n_commits)
-
-    # no new commits then exit (skip commit step in CI)
-    if n_commits <= 0:
-        logging.info("No new commits found, exiting")
-        sys.exit(0)
+    logging.info("Found %s commits in the past 12 months", n_commits)
+    if not n_commits:
+        return 0, {}
 
     # count the clock
     clock_counts = local_dates_to_clock_count(local_dates)
@@ -199,7 +180,7 @@ def proceed() -> None:
     }
     logging.info("clock_count_d %s", clock_count_d)
 
-    clock_percent_d = {
+    return n_commits, {
         "morning": round(clock_count_d["morning"] / n_commits, 2) * 100,
         "day": round(clock_count_d["day"] / n_commits, 2) * 100,
         "evening": round(clock_count_d["evening"] / n_commits, 2) * 100,
@@ -207,24 +188,15 @@ def proceed() -> None:
     }
 
 
-def proceed_dryrun() -> None:
-    global n_commits
-    global clock_percent_d
-
+def proceed_dryrun() -> tuple[int, Dict[str, float]]:
     n_commits = 142
     n_morning_commits = 25
     n_day_commits = 30
     n_evening_commits = 20
     n_night_commits = n_commits - n_morning_commits - n_day_commits - n_evening_commits
-    clock_percent_d = {
+    return n_commits, {
         "morning": n_morning_commits,
         "day": n_day_commits,
         "evening": n_evening_commits,
         "night": n_night_commits
     }
-
-
-if is_dryrun:
-    proceed_dryrun()
-else:
-    proceed()

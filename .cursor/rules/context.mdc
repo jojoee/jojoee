@@ -33,7 +33,7 @@ jojoee/
 - pytest for testing, flake8 for linting
 - PIL/Pillow for image generation
 - imageio for GIF creation
-- requests-cache for GitHub API caching
+- requests for GitHub API calls
 - Docker with uvicorn for deployment
 
 ## Python Conventions
@@ -96,17 +96,16 @@ docker run -p 8000:8000 jojoee
 
 ## GitHub API Conventions
 
-- Always validate API response type before iterating: `if not isinstance(events, list): sys.exit(1)`
-- Use Compare API for commit details (Events API omits `commits` array): `/repos/{owner}/{repo}/compare/{before}...{head}`
-- Add rate limiting between API calls: `time.sleep(0.2)`
-- Use tuple auth: `requests.get(url, auth=(GITHUB_USER, GITHUB_TOKEN))`
+- Validate Commit Search responses and fail on incomplete results.
+- Read up to five pages of commits authored by `GH_USER` in the past 12 months, newest first by committer date.
+- Authenticate search requests with `GH_USER` and `GH_TOKEN`.
 
 ## CI/CD Workflow
 
 GitHub Actions runs daily at 1am UTC to:
-1. Fetch latest GitHub commit data via `event.py`
-2. Generate new README.md with commit statistics
-3. Auto-commit changes to repository
+1. Fetch GitHub commit data via `event.py`.
+2. Generate the report into a temporary file.
+3. Replace and commit `README.md` only when the report is nonempty and changed.
 
 Required secrets: `GH_USER`, `GH_TOKEN`, `GITHUB_TOKEN`
 

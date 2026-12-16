@@ -25,16 +25,24 @@ jobs:
         run: uv pip install -r requirements.txt
 
       - name: Update README.md
+        id: generate_readme
         env:
           GH_USER: ${{ secrets.GH_USER }}
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
         run: |
-          uv run python event.py > README.md
-          cat README.md # debug
+          candidate="$(mktemp .README.md.XXXXXX)"
+          trap 'rm -f "$candidate"' EXIT
+          uv run python event.py > "$candidate"
+          if [ -s "$candidate" ] && ! cmp -s "$candidate" README.md; then
+            mv "$candidate" README.md
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Commit changes
+        if: steps.generate_readme.outputs.changed == 'true'
         uses: EndBug/add-and-commit@v5
         with:
+          add: README.md
           author_name: Nathachai Thongniran
           author_email: inid3a@gmail.com
           message: "ci(bot): update README.md"

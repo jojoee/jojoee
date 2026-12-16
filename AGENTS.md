@@ -6,7 +6,7 @@ Instructions for AI coding agents working on **jojoee**.
 
 jojoee is a Python project with two responsibilities:
 
-1. **README generator** — `event.py` prints commit-time statistics to stdout; CI redirects that output to `README.md`.
+1. **README generator** — `event.py` prints commit-time statistics to stdout. CI replaces `README.md` when the report is nonempty and has changed.
 2. **API server** — FastAPI app in `app/main.py` serves UTC clock images and GIFs (`module/image.py`).
 
 Human-facing sample output is in [README.md](README.md). Do not duplicate the generated stats table here.
@@ -38,7 +38,7 @@ source .venv/bin/activate
 uv pip install -r requirements.txt -r requirements-dev.txt
 ```
 
-**Stack**: FastAPI, uvicorn, Pillow, imageio, requests-cache, pytest, flake8.
+**Stack**: FastAPI, uvicorn, Pillow, imageio, requests, pytest, flake8.
 
 ## Commands
 
@@ -96,12 +96,6 @@ if not isinstance(events, list):
     sys.exit(1)
 ```
 
-- GitHub Compare API URLs with f-strings:
-
-```python
-f"https://api.github.com/repos/{repo}/compare/{sha1}...{sha2}"
-```
-
 **FastAPI**
 
 - Routes: `@app.get("/path")`
@@ -112,7 +106,7 @@ f"https://api.github.com/repos/{repo}/compare/{sha1}...{sha2}"
 
 `event.py` calls `show_commit_text()` from `module/commit.py` only.
 
-CI (`.github/workflows/readme.yml`) runs `python event.py > README.md`. Changes to README content belong in `module/commit.py` and/or `event.py`, not manual edits to `README.md`.
+CI (`.github/workflows/readme.yml`) runs `uv run python event.py` into a temporary file. The workflow only replaces `README.md` when generation succeeds and produces changed, nonempty output. Changes to README content belong in `module/commit.py` or `event.py`.
 
 Removing only the README footer does **not** imply removing `/api/utcnow*` endpoints in `app/main.py`.
 
@@ -123,14 +117,13 @@ Used by `event.py` / `module/commit.py` for CI behavior:
 | Exit | Meaning |
 |------|---------|
 | `sys.exit(1)` | Hard failure — CI must not commit |
-| `sys.exit(0)` | Graceful skip — CI must not commit |
-| Normal return | Success — CI may commit |
+| `0` with empty stdout | No matching commits. CI preserves the existing README. |
+| `0` with a report on stdout | CI may replace and commit the README if the content changed. |
 
 ## GitHub API
 
-- Validate response types before loops (`isinstance(..., list)`).
-- Use **Compare API** for commit details; Events API omits the `commits` array.
-- Rate limit: `time.sleep(0.2)` between calls.
+- Validate the Commit Search response and reject incomplete results before publishing.
+- Search for commits authored by `GH_USER` in the past 12 months, sorted by committer date descending. Fetch up to five pages of 100 results and count each SHA once in the Bangkok time buckets.
 - Auth: `requests.get(url, auth=(GITHUB_USER, GITHUB_TOKEN))`.
 
 ## API endpoints
@@ -154,9 +147,9 @@ Image routes use `is_image_request()` so non-image clients get an empty 200 inst
 
 **Push** (`.github/workflows/continuous-integration.yml`): flake8 + pytest on Python 3.14.5 via uv.
 
-**Daily README** (`.github/workflows/readme.yml`): cron `0 1 * * *` (1am UTC) runs `python event.py > README.md`, then auto-commits with `ci(bot): update README.md`.
+**Daily README** (`.github/workflows/readme.yml`) runs at 1am UTC and auto-commits a changed report with `ci(bot): update README.md`.
 
-The daily README workflow reads GitHub activity with `GH_USER` and `GH_TOKEN` and commits with the built-in `GITHUB_TOKEN`.
+The daily README workflow searches commits with `GH_USER` and `GH_TOKEN` and commits with the built-in `GITHUB_TOKEN`.
 
 ## Git and PR conventions
 

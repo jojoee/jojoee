@@ -156,7 +156,7 @@ Image routes use `is_image_request()` so non-image clients get an empty 200 inst
 
 **Daily README** (`.github/workflows/readme.yml`): cron `0 1 * * *` (1am UTC) runs `python event.py > README.md`, then auto-commits with `ci(bot): update README.md`.
 
-Secrets used in workflows: `GH_USER`, `GH_TOKEN`, `GITHUB_TOKEN`. The readme workflow also references trading API env vars (`API_KEY*`, etc.) — never log or commit these.
+The daily README workflow reads GitHub activity with `GH_USER` and `GH_TOKEN` and commits with the built-in `GITHUB_TOKEN`.
 
 ## Git and PR conventions
 
